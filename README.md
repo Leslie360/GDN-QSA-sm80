@@ -226,6 +226,44 @@ amortizes over larger ones): `GC=8` in the `S<=2048` reset band, `GC=16` for
 `S<=4096`, `GC=32` for the `8192..16384` band, `GC=64` beyond (A800 sweep,
 g=-rand*2.0).
 
+### gdn_chunk — three-way backend comparison + rel-L2 vs an fp32 reference
+
+Same inputs, same dtype (bf16), same GPU, warmup + median. `rel-L2` is
+`||out − fp32_ref|| / ||fp32_ref||`, computed for **every** backend against the
+same pure-torch fp32 reference (`gdn_chunk_reference`), so accuracy and speed
+are read off one table. `vs X = X_ms / ours_ms` (>1 means ours is faster).
+
+| S | ours (ms) | fla (ms) | sglang (ms) | vs fla | vs sglang | rel-L2 ours | rel-L2 fla | rel-L2 sglang |
+|---|---|---|---|---|---|---|---|---|
+| 2048 | **0.423** | 0.527 | 0.370 | 1.25x | **0.87x** | 5.04e-03 | 3.26e-03 | 3.26e-03 |
+| 4096 | **0.560** | 0.616 | 0.666 | 1.10x | 1.19x | 5.04e-03 | 3.25e-03 | 3.25e-03 |
+| 8192 | **0.950** | 1.174 | 1.251 | 1.24x | 1.32x | 5.05e-03 | 3.26e-03 | 3.26e-03 |
+| 32768 | **2.650** | 4.111 | 4.421 | 1.55x | 1.67x | 5.05e-03 | 3.25e-03 | 3.25e-03 |
+
+Reproduce: `PYTHONPATH=<repo> python benchmarks/bench_gdn_backends.py`
+(`fla` / `sglang` are optional; each is labelled and skipped if not importable.)
+
+**Read this table honestly — it is not a clean sweep:**
+
+- **vs `fla`: ours leads at every length** (1.10x → 1.55x, widening with S).
+- **vs the sglang backend: ours is *slower* at S=2048 (0.87x)** and only takes
+  the lead from S=4096 onward (1.19x → 1.67x). That kernel is the serving-path
+  kernel, tuned for short-context decode; at S=2048 its fixed overhead is lower
+  than ours. **If your workload is short-sequence, the sglang kernel is the
+  better choice** — this table says so.
+- **Accuracy: ours is ~1.5x the rel-L2 of the fla lineage** (5.0e-03 vs 3.3e-03
+  at every length). `fla` and the sglang backend are numerically *identical*
+  (3.25–3.26e-03), as expected — the sglang kernel is derived from it. Both are
+  ordinary bf16 error levels, but the gap is real and reproducible, and a caller
+  with a tight accuracy budget should know it before switching.
+
+Baseline versions: `fla` **0.6.0** (from source), sglang `kernels/ops/attention/fla/chunk.py`.
+> The `fla` column in the table further up was measured against a **different
+> fla release**. The PyPI artifact for `fla 0.5.2` no longer ships `fla/ops/`
+> at all (only `layers/ models/ modules/ utils/`), so that version is **not
+> reproducible from PyPI**; the numbers here use 0.6.0 from source. Do not
+> compare the two tables' `fla` columns directly.
+
 ### qsa_indexer (vs vectorized eager, fp32, Hq=4/D=128/R=64/r=4/KB=512)
 
 | S | ours (ms) | eager (ms) | speedup |
@@ -308,6 +346,42 @@ Reproduce: `CUDA_VISIBLE_DEVICES=0 python benchmarks/bench_qsa_core.py`
 
 All tables are from the clean-A800 `bash scripts/bench_all.sh` run logged in
 [`docs/VALIDATION_LOG.md`](docs/VALIDATION_LOG.md).
+
+## Known limitations
+
+- **`gdn_chunk` has no `initial_state` input — it always starts from a zero
+  recurrent state.** `grep -rn "initial_state" gdn_qsa_sm80/` returns nothing:
+  no parameter, no buffer, no write-back path. A serving stack that carries a
+  persistent state pool across decode steps therefore cannot use this kernel as
+  a drop-in replacement. sglang's GDN backend is exactly that stack — it calls
+  `chunk_gated_delta_rule(..., initial_state=ssm_states,
+  initial_state_indices=cache_indices, inplace_update=...)` on every extend,
+  including the continuation path where the state is non-zero.
+- **So there is no serve-level comparison, and that is a deliberate choice, not
+  a gap in effort.** The zero-state path *is* verified equivalent to sglang's
+  GDN math (`benchmarks/check_sglang_equivalence.py`): 5.29e-03 rel-L2 at
+  S=2048 and S=8192, at the bf16 noise floor. The non-zero-state case returns
+  **9.29e-02** — that number *is* the capability gap, not an accuracy figure,
+  because the two sides are not computing the same function.
+  Standing a server on top of it would produce a service that starts, emits
+  tokens, and **computes something else**; its tok/s and speculative-accept
+  numbers would be meaningless. Publishing them would be worse than publishing
+  nothing.
+- **What is already shown to be viable: variable-length batching.** Running the
+  kernel per segment and stitching the outputs reproduces sglang's `cu_seqlens`
+  path to 5.28e-03 rel-L2 (ragged 512+1024+2048). An integration needs
+  per-segment dispatch, not a new varlen kernel.
+- **In-kernel q/k L2 normalisation is not implemented.** sglang normalises
+  inside the kernel (`use_qk_l2norm_in_kernel=True`). The equivalence gate
+  applies the same normalisation in torch on both sides so the comparison
+  isolates the math; an integration must either move it into the kernel or do
+  it in Python ahead of the call.
+- **Accuracy is ~1.5x the rel-L2 of the fla lineage** (5.0e-03 vs 3.3e-03 —
+  see the three-way table above). Ordinary bf16 levels, but real and
+  reproducible.
+- **vs the sglang backend, this kernel is slower at S=2048** (0.87x) and only
+  takes the lead from S=4096. For short-sequence work the sglang kernel is the
+  better choice.
 
 ## Roadmap
 
